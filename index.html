@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Teachable Machine + MQTT (orange classify)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <!-- JS Libs -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8.4/dist/teachablemachine-image.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+
+  <style>
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      margin: 0; padding: 0;
+      background: linear-gradient(135deg, #fff3e0, #ffe0b2);
+      color: #4e342e;
+      text-align: center;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    h2 {
+      margin: 18px 0 8px;
+      color: #e65100;
+      font-size: 1.8rem;
+      text-shadow: 1px 1px 2px rgba(255, 183, 77, 0.6);
+    }
+    .buttons {
+      display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;
+    }
+    button {
+      padding: 12px 22px;
+      border: none;
+      border-radius: 24px;
+      cursor: pointer;
+      font-weight: 600;
+      background: linear-gradient(135deg, #ff9800, #e65100);
+      color: #fff;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    button:hover {
+      transform: scale(1.05);
+      box-shadow: 0 4px 12px rgba(255, 152, 0, 0.4);
+    }
+    #status {
+      margin: 14px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-weight: 600;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+    }
+    .success { background: rgba(255, 152, 0, 0.85); color: #fff; }
+    .error { background: rgba(244, 67, 54, 0.85); color: #fff; }
+    #webcam-container {
+      margin: 10px auto;
+      padding: 10px;
+      border-radius: 14px;
+      max-width: 640px;
+      width: 95%;
+      background: #fff8e1;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.1);
+    }
+    #webcam-container canvas {
+      width: 100%;
+      border-radius: 12px;
+    }
+    #label-container {
+      margin: 12px auto 18px;
+      max-width: 480px;
+      width: 95%;
+      background: #fff3e0;
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: 0 3px 10px rgba(0,0,0,0.08);
+    }
+    #label-container div {
+      padding: 6px 0;
+      font-weight: 500;
+      color: #e65100;
+    }
+  </style>
+</head>
+<body>
+  <h2>🍊 Orange Classify</h2>
+  <div class="buttons">
+    <button onclick="init('environment')">📷 Start (Back Camera)</button>
+    <button onclick="init('user')">🤳 Start (Front Camera)</button>
+    <button onclick="stopRun()">🛑 Stop</button>
+  </div>
+
+  <div id="status">Ready.</div>
+  <div id="webcam-container"></div>
+  <div id="label-container"></div>
+
+  <script>
+    const MODEL_URL_BASE = "https://teachablemachine.withgoogle.com/models/H7rdOxbAM/";
+    const MQTT = { host: "broker.hivemq.com", port: 8000, path: "/mqtt", ssl: false };
+    const MQTT_TOPIC = "YOK989";
+
+    let model, webcam, labelContainer, maxPredictions;
+    let mqttClient, mqttConnected = false;
+    let isRunning = false, animId = null;
+    let lastSentTime = 0; // สำหรับดีเลย์ 3 วิ
+
+    function $(id){ return document.getElementById(id); }
+    function updateStatus(msg, type=""){ 
+      const el = $("status");
+      el.textContent = msg;
+      el.className = type;
+    }
+
+    function connectMQTT(){
+      return new Promise((resolve, reject)=>{
+        try{
+          const clientId = "clientId-d1UBDAEe9p" + Math.random().toString(16).slice(2);
+          mqttClient = new Paho.MQTT.Client(MQTT.host, MQTT.port, MQTT.path, clientId);
+          mqttClient.onConnectionLost = (res)=>{
+            console.error("MQTT lost", res);
+            mqttConnected = false;
+            updateStatus("MQTT lost","error");
+          };
+          mqttClient.connect({
+            useSSL: MQTT.ssl,
+            timeout: 5,
+            onSuccess: ()=>{
+              mqttConnected = true;
+              updateStatus("MQTT connected","success");
+              resolve();
+            },
+            onFailure: (e)=>{
+              mqttConnected = false;
+              updateStatus("MQTT failed","error");
+              reject(e);
+            }
+          });
+        }catch(err){ reject(err); }
+      });
+    }
+
+    async function init(facingMode="environment"){
+      if(isRunning) stopRun();
+      try{
+        isRunning = true;
+        updateStatus("Connecting MQTT...");
+        await connectMQTT();
+
+        updateStatus("Loading model...");
+        model = await tmImage.load(MODEL_URL_BASE+"model.json", MODEL_URL_BASE+"metadata.json");
+        maxPredictions = model.getTotalClasses();
+        updateStatus("Model ready","success");
+
+        webcam = new tmImage.Webcam(320,240,facingMode==="user");
+        await webcam.setup({facingMode});
+        await webcam.play();
+        $("webcam-container").innerHTML="";
+        $("webcam-container").appendChild(webcam.canvas);
+
+        labelContainer = $("label-container");
+        labelContainer.innerHTML="";
+        for(let i=0;i<maxPredictions;i++){
+          labelContainer.appendChild(document.createElement("div"));
+        }
+
+        async function loop(){
+          if(isRunning){
+            webcam.update();
+            await predict();
+            animId=requestAnimationFrame(loop);
+          }
+        }
+        loop();
+        updateStatus("Camera on — detecting...","success");
+      }catch(e){
+        console.error(e);
+        updateStatus("Init error","error");
+        isRunning=false;
+      }
+    }
+
+    async function predict(){
+      const preds = await model.predict(webcam.canvas);
+
+      for(let i=0;i<preds.length;i++){
+        labelContainer.children[i].innerText =
+          preds[i].className+": "+(preds[i].probability*100).toFixed(1)+"%";
+      }
+
+      const best = preds.reduce((a,b)=> a.probability>b.probability?a:b);
+      const probPercent = best.probability * 100;
+
+      const now = Date.now();
+      if(mqttConnected){
+        if(probPercent >= 80 && now - lastSentTime >= 3000){ // 3 วิ
+          mqttClient.send(MQTT_TOPIC, best.className);
+          updateStatus("Sent to MQTT: "+best.className,"success");
+          lastSentTime = now;
+        }
+      }
+    }
+
+    function stopRun(){
+      isRunning=false;
+      if(animId) cancelAnimationFrame(animId);
+      if(webcam) webcam.stop();
+      if(mqttClient && mqttConnected) mqttClient.disconnect();
+      mqttConnected = false;
+      updateStatus("Stopped","error");
+    }
+  </script>
+</body>
+</html>
